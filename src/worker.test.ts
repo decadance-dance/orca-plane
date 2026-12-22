@@ -98,6 +98,28 @@ test('connect validates, saves one secret record, shows the user and loads the i
   await worker.deactivate()
 })
 
+test('connect falls back to v1 on v2 404 and persists that version', async () => {
+  const fake = plane((url) => {
+    if (url.pathname === '/api/v2/users/me/') return { status: 404, json: {} }
+    if (url.pathname.endsWith('/projects-lite/')) return { json: { results: [], next_cursor: null, next_page_results: false } }
+    return undefined
+  })
+  const h = host()
+  const worker = await mountWorker(main, { host: h })
+  assert.equal((await worker.request('connection.connect', CLOUD)).ok, true)
+  assert.deepEqual(fake.calls.slice(0, 3).map((c) => new URL(c.url).pathname), ['/api/v2/users/me/', '/api/v1/users/me/', '/api/v1/workspaces/truelogic/projects-lite/'])
+  const saved = h.callsOf('secrets.set')[0] as { value: string }
+  assert.equal(JSON.parse(saved.value).apiVersion, 'v1')
+  await worker.deactivate()
+})
+
+test('connect never downgrades a v2 authentication or malformed response', async () => {
+  for (const answer of [{ status: 401, json: {} }, { status: 403, json: {} }, { json: {} }, { status: 404, body: '<html>Not found</html>', headers: { 'content-type': 'text/html' } }, new Error('offline')]) {
+    const { calls } = await refused((url) => url.pathname === '/api/v2/users/me/' ? answer : undefined as never)
+    assert.equal(calls.length, 1)
+  }
+})
+
 async function refused(route: Route, input = CLOUD) {
   const fake = plane(route as never)
   const h = host()

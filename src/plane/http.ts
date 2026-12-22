@@ -1,7 +1,7 @@
 // The only way the plugin talks to Plane: every request is bound to one connection's API base,
 // carries its token in X-API-Key, never follows a redirect, and fails with a classified error.
 
-export type Conn = { apiBase: string; token: string }
+export type Conn = { apiBase: string; token: string; apiVersion?: 'v1' | 'v2' }
 
 export type ErrorKind =
   | 'auth'
@@ -43,6 +43,8 @@ export type GetOptions = {
   signal?: AbortSignal
   /** Epoch ms after which no retry is attempted. */
   deadline?: number
+  /** Called before every HTTP attempt, including a retry. */
+  beforeAttempt?: () => void
 }
 
 /** `path` is relative to the API base, e.g. `/api/v2/users/me/`. */
@@ -53,7 +55,8 @@ export async function planeGet(conn: Conn, path: string, options: GetOptions = {
     throw new PlaneError('bad_response', 'Refused a request outside the connected server.')
   }
   try {
-    return await once(conn, url.toString(), options.signal)
+    options.beforeAttempt?.()
+    return await once(conn, url.toString(), options.signal, options.beforeAttempt ? options.deadline : undefined)
   } catch (error) {
     if (!(error instanceof PlaneError) || error.kind !== 'rate_limited' || error.retryAt === undefined) {
       throw error
@@ -63,17 +66,18 @@ export async function planeGet(conn: Conn, path: string, options: GetOptions = {
     if (wait > MAX_RETRY_WAIT_MS || env.now() + wait >= deadline) throw error
     await env.sleep(wait)
     if (options.signal?.aborted) throw new PlaneError('cancelled', 'Cancelled.')
-    return await once(conn, url.toString(), options.signal)
+    options.beforeAttempt?.()
+    return await once(conn, url.toString(), options.signal, options.beforeAttempt ? options.deadline : undefined)
   }
 }
 
-async function once(conn: Conn, url: string, outer?: AbortSignal): Promise<unknown> {
+async function once(conn: Conn, url: string, outer?: AbortSignal, deadline?: number): Promise<unknown> {
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
     controller.abort()
-  }, env.timeoutMs)
+  }, Math.max(0, Math.min(env.timeoutMs, (deadline ?? Infinity) - env.now())))
   const onAbort = () => controller.abort()
   outer?.addEventListener('abort', onAbort)
   try {

@@ -93,7 +93,7 @@ export class Connections {
     } catch {
       return null
     }
-    const { token, apiBase, appBase, hostKind, slug, userId, userName } = saved
+    const { token, apiBase, appBase, hostKind, slug, userId, userName, apiVersion } = saved
     if (
       typeof token !== 'string' ||
       typeof apiBase !== 'string' ||
@@ -101,12 +101,13 @@ export class Connections {
       (hostKind !== 'cloud' && hostKind !== 'self-hosted') ||
       typeof slug !== 'string' ||
       typeof userId !== 'string' ||
-      typeof userName !== 'string'
+      typeof userName !== 'string' ||
+      (apiVersion !== undefined && apiVersion !== 'v1' && apiVersion !== 'v2')
     ) {
       return null
     }
     const id = await connectionId(apiBase, slug, userId)
-    return { token, apiBase, appBase, hostKind, slug, userId, userName, id }
+    return { token, apiBase, appBase, hostKind, slug, userId, userName, apiVersion, id }
   }
 
   private locked<T>(task: () => Promise<T>): Promise<T> {
@@ -139,8 +140,19 @@ export class Connections {
       const candidate: Conn = { apiBase: urls.apiBase, token }
       let user: { id: string; displayName: string }
       try {
-        // users/me first: a 404 there means no v2, a 404 on the list then means no such workspace.
-        user = await me(candidate)
+        // Only a classified v2 users/me 404 permits a fallback, never HTML or malformed answers.
+        try {
+          user = await me(candidate)
+        } catch (error) {
+          if (!(error instanceof PlaneError) || error.kind !== 'unsupported_server' || error.status !== 404 || error.message !== 'The server does not serve Plane API v2.') throw error
+          candidate.apiVersion = 'v1'
+          try {
+            user = await me(candidate)
+          } catch (v1Error) {
+            if (v1Error instanceof PlaneError && v1Error.kind === 'not_found') throw error
+            throw v1Error
+          }
+        }
         await listMyOpenItems(candidate, slug, user.id, { maxPages: 1 })
       } catch (error) {
         return { ok: false, error: connectError(error, slug) }
@@ -152,7 +164,8 @@ export class Connections {
         hostKind: urls.hostKind,
         slug,
         userId: user.id,
-        userName: user.displayName
+        userName: user.displayName,
+        ...(candidate.apiVersion ? { apiVersion: candidate.apiVersion } : {})
       }
       try {
         await this.orca.secrets.set(SECRET, JSON.stringify(record))
