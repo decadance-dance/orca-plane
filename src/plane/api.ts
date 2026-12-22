@@ -1,5 +1,6 @@
-// Plane API v2 calls the plugin makes. All read-only.
+// Plane API calls the plugin makes. All read-only.
 import { type Conn, PlaneError, planeGet } from './http'
+import { detailV1, listV1 } from './v1'
 
 export const PER_PAGE = 200
 export const MAX_PAGES = 5
@@ -21,9 +22,9 @@ export type Me = { id: string; displayName: string }
 export async function me(conn: Conn, signal?: AbortSignal): Promise<Me> {
   let body: unknown
   try {
-    body = await planeGet(conn, '/api/v2/users/me/', { signal })
+    body = await planeGet(conn, `/api/${conn.apiVersion ?? 'v2'}/users/me/`, { signal })
   } catch (error) {
-    if (error instanceof PlaneError && error.kind === 'not_found') {
+    if (error instanceof PlaneError && error.kind === 'not_found' && conn.apiVersion !== 'v1') {
       throw new PlaneError('unsupported_server', 'The server does not serve Plane API v2.', 404)
     }
     throw error
@@ -50,6 +51,7 @@ export async function listMyOpenItems(
   userId: string,
   options: ListOptions = {}
 ): Promise<ListResult> {
+  if (conn.apiVersion === 'v1') return listV1(conn, slug, userId, options)
   const path = `/api/v2/workspaces/${encodeURIComponent(slug)}/work-items/`
   const rows: unknown[] = []
   const seen = new Set<string>()
@@ -89,6 +91,7 @@ export async function getItem(
   key: string,
   signal?: AbortSignal
 ): Promise<unknown> {
+  if (conn.apiVersion === 'v1') return detailV1(conn, slug, projectId, key, signal)
   const path =
     `/api/v2/workspaces/${encodeURIComponent(slug)}/projects/${encodeURIComponent(projectId)}` +
     `/work-items/${encodeURIComponent(key)}/`
@@ -97,6 +100,7 @@ export async function getItem(
 
 /** A work item by its key alone (`KEY-N`), from any project: Plane v2 get by identifier. */
 export async function getItemByKey(conn: Conn, slug: string, key: string, signal?: AbortSignal): Promise<unknown> {
+  if (conn.apiVersion === 'v1') return detailV1(conn, slug, undefined, key, signal)
   const path = `/api/v2/workspaces/${encodeURIComponent(slug)}/work-items/${encodeURIComponent(key)}/`
   return planeGet(conn, path, { query: { expand: DETAIL_EXPAND }, signal })
 }
