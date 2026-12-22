@@ -4,6 +4,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { listMyOpenItems, me } from './plane/api'
 import { type Conn, PlaneError } from './plane/http'
+import { validateV1Workspace } from './plane/v1'
 import { normalizeServer, normalizeSlug, type UrlError } from './plane/url'
 import type { ConnectInput, ConnectionStatus, Result } from './protocol'
 
@@ -153,7 +154,8 @@ export class Connections {
             throw v1Error
           }
         }
-        await listMyOpenItems(candidate, slug, user.id, { maxPages: 1 })
+        if (candidate.apiVersion === 'v1') await validateV1Workspace(candidate, slug)
+        else await listMyOpenItems(candidate, slug, user.id, { maxPages: 1 })
       } catch (error) {
         return { ok: false, error: connectError(error, slug) }
       }

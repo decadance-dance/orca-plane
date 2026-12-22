@@ -32,29 +32,53 @@ test('v1 pages projects and items, filters locally, keeps unknown states and sor
   assert.ok(Number(url.searchParams.get('per_page')) <= 1000)
 })
 
-test('v1 repeated cursors and exhausted request budget report partial', async () => {
+test('v1 first item page failure after projects throws instead of returning an empty partial list', async () => {
+  fakeFetch((url) => url.pathname.endsWith('/projects-lite/') ? { json: page([{ id: 'p', identifier: 'PP' }]) } : { status: 500, json: { detail: 'items failed' } })
+  await assert.rejects(listMyOpenItems(v1, 'slug', 'me'), (e: unknown) => e instanceof PlaneError && /items failed/.test(e.message))
+})
+
+test('v1 later item page failure keeps loaded items as partial', async () => {
+  fakeFetch((url) => url.pathname.endsWith('/projects-lite/') ? { json: page([{ id: 'p', identifier: 'PP' }]) } : url.searchParams.has('cursor') ? { status: 500, json: { detail: 'items failed' } } : { json: page([item('1', 'started')], 'next', true) })
+  const result = await listMyOpenItems(v1, 'slug', 'me')
+  assert.equal(result.completeness, 'partial')
+  assert.deepEqual(result.rows.map((x: any) => x.identifier), ['PP-1'])
+})
+
+test('v1 repeated item cursor is partial, while a project-only budget failure throws', async () => {
   fakeFetch((url) => url.pathname.endsWith('/projects-lite/') ? { json: page([{ id: 'p', identifier: 'PP' }]) } : { json: page([item('1', 'started')], 'same', true) })
   const repeated = await listMyOpenItems(v1, 'slug', 'me')
   assert.equal(repeated.completeness, 'partial')
   const fake = fakeFetch(() => ({ json: page([{ id: 'p', identifier: 'PP' }], 'next', true) }))
-  const limited = await listMyOpenItems(v1, 'slug', 'me', { maxPages: 1 })
-  assert.equal(limited.completeness, 'partial')
+  await assert.rejects(listMyOpenItems(v1, 'slug', 'me', { maxPages: 1 }), (e: unknown) => e instanceof PlaneError && !e.message.includes('newest'))
   assert.equal(fake.calls.length, 1)
-  assert.ok(!limited.error?.includes('newest'))
 })
 
 test('v1 retry consumes the same strict request budget', async () => {
   const fake = fakeFetch((url) => url.pathname.endsWith('/projects-lite/') ? { json: page([{ id: 'p', identifier: 'PP' }]) } : { status: 429, headers: { 'retry-after': '0' }, json: {} })
-  const result = await listMyOpenItems(v1, 'slug', 'me', { maxPages: 2 })
-  assert.equal(result.completeness, 'partial')
+  await assert.rejects(listMyOpenItems(v1, 'slug', 'me', { maxPages: 2 }), (e: unknown) => e instanceof PlaneError)
   assert.equal(fake.calls.length, 2)
 })
 
-test('v1 malformed first page fails and a malformed later page is partial', async () => {
+test('v1 malformed project pages fail even after a valid project page', async () => {
   fakeFetch(() => ({ json: { results: null } }))
   await assert.rejects(listMyOpenItems(v1, 'slug', 'me'), (e: unknown) => e instanceof PlaneError)
   fakeFetch((url) => url.searchParams.has('cursor') ? { json: { results: null } } : { json: page([], 'next', true) })
-  assert.equal((await listMyOpenItems(v1, 'slug', 'me')).completeness, 'partial')
+  await assert.rejects(listMyOpenItems(v1, 'slug', 'me'), (e: unknown) => e instanceof PlaneError)
+})
+
+test('v1 missing sequence is unreadable and marks the scan partial without losing valid keys', async () => {
+  fakeFetch((url) => url.pathname.endsWith('/projects-lite/') ? { json: page([{ id: 'p', identifier: 'PP' }]) } : { json: page([{ ...item('1', 'started'), sequence_id: undefined }, item('2', 'started'), { ...item('3', 'started'), sequence_id: undefined, identifier: 'PP-3' }]) })
+  const result = await listMyOpenItems(v1, 'slug', 'me')
+  assert.equal(result.completeness, 'partial')
+  assert.deepEqual(result.rows.map((x: any) => x.identifier), ['PP-2', 'PP-3'])
+  assert.match(result.error ?? '', /unreadable/i)
+})
+
+test('v1 scan with only unreadable assigned items is partial', async () => {
+  fakeFetch((url) => url.pathname.endsWith('/projects-lite/') ? { json: page([{ id: 'p', identifier: 'PP' }]) } : { json: page([{ ...item('1', 'started'), sequence_id: undefined }]) })
+  const result = await listMyOpenItems(v1, 'slug', 'me')
+  assert.equal(result.completeness, 'partial')
+  assert.deepEqual(result.rows, [])
 })
 
 test('v1 key lookup handles a Unicode project identifier', async () => {

@@ -9,10 +9,23 @@ const LIMIT = 50
 const DURATION = 90_000
 const EXPAND = 'state,assignees,labels,parent'
 
+/** Validate the workspace without consuming the list scan's request budget. */
+export async function validateV1Workspace(conn: Conn, slug: string): Promise<void> {
+  const body = record(await planeGet(conn, `/api/v1/workspaces/${encodeURIComponent(slug)}/projects-lite/`, { query: { per_page: '1000' } }))
+  if (!Array.isArray(body.results) || typeof body.next_page_results !== 'boolean') throw new PlaneError('bad_response', 'Plane sent a malformed project page.')
+  for (const raw of body.results) {
+    const project = record(raw)
+    if (!string(project.id) || !string(project.identifier)) throw new PlaneError('bad_response', 'Plane sent an unreadable project.')
+  }
+}
+
 function normalize(raw: unknown, prefix = '', key = ''): Row {
   const row = record(raw)
   const project = record(row.project_detail)
-  const identifier = string(row.identifier) || key || (string(row.project_identifier) || string(project.identifier) || prefix) + '-' + String(row.sequence_id ?? '')
+  const projectPrefix = string(row.project_identifier) || string(project.identifier) || prefix
+  const sequence = row.sequence_id
+  const sequenceText = typeof sequence === 'number' && Number.isSafeInteger(sequence) && sequence >= 0 ? String(sequence) : typeof sequence === 'string' && /^\d+$/.test(sequence) ? sequence : ''
+  const identifier = string(row.identifier) || key || (projectPrefix && sequenceText ? `${projectPrefix}-${sequenceText}` : '')
   return { ...row, identifier, project_id: string(row.project_id) || string(row.project) || string(project.id) }
 }
 
@@ -21,7 +34,7 @@ export async function listV1(conn: Conn, slug: string, userId: string, options: 
   const deadline = Math.min(options.deadline ?? Infinity, env.now() + DURATION)
   const limit = Math.max(0, Math.min(options.maxPages ?? LIMIT, LIMIT))
   let requests = 0
-  let pages = 0
+  let unreadable = 0
   const rows: Row[] = []
   const projects: Row[] = []
   const beforeAttempt = () => {
@@ -34,7 +47,6 @@ export async function listV1(conn: Conn, slug: string, userId: string, options: 
     for (;;) {
       const body = record(await planeGet(conn, path, { query: { ...query, ...(cursor ? { cursor } : {}) }, signal: options.signal, deadline, beforeAttempt }))
       if (!Array.isArray(body.results) || typeof body.next_page_results !== 'boolean') throw new PlaneError('bad_response', 'Plane sent a malformed page.')
-      pages++
       consume(body.results)
       if (!body.next_page_results) return
       const next = body.next_cursor
@@ -59,14 +71,20 @@ export async function listV1(conn: Conn, slug: string, userId: string, options: 
           if (!Array.isArray(row.assignees)) throw new PlaneError('bad_response', 'Plane sent an item without assignee details.')
           const assigned = row.assignees.some((person) => (typeof person === 'string' ? person : string(record(person).id)) === userId)
           const group = string(record(row.state).group)
-          if (assigned && group !== 'completed' && group !== 'cancelled') rows.push(normalize(row, string(project.identifier)))
+          if (assigned && group !== 'completed' && group !== 'cancelled') {
+            const normalized = normalize(row, string(project.identifier))
+            if (normalized.identifier) rows.push(normalized)
+            else unreadable++
+          }
         }
       })
     }
     rows.sort((a, b) => string(b.updated_at).localeCompare(string(a.updated_at)))
-    return { rows, completeness: 'complete' }
+    return unreadable
+      ? { rows, completeness: 'partial', error: `${unreadable} items were unreadable.` }
+      : { rows, completeness: 'complete' }
   } catch (error) {
-    if (pages === 0 || !(error instanceof PlaneError)) throw error
+    if (rows.length === 0 || !(error instanceof PlaneError)) throw error
     rows.sort((a, b) => string(b.updated_at).localeCompare(string(a.updated_at)))
     return { rows, completeness: 'partial', error: error.message }
   }

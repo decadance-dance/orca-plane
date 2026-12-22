@@ -113,6 +113,19 @@ test('connect falls back to v1 on v2 404 and persists that version', async () =>
   await worker.deactivate()
 })
 
+test('v1 connect refuses an unreadable project in its validation page', async () => {
+  plane((url) => {
+    if (url.pathname === '/api/v2/users/me/') return { status: 404, json: {} }
+    if (url.pathname.endsWith('/projects-lite/')) return { json: { results: [{ id: 'p' }], next_cursor: null, next_page_results: false } }
+    return undefined
+  })
+  const h = host()
+  const worker = await mountWorker(main, { host: h })
+  assert.equal((await worker.request('connection.connect', CLOUD)).ok, false)
+  assert.equal(h.callsOf('secrets.set').length, 0)
+  await worker.deactivate()
+})
+
 test('connect never downgrades a v2 authentication or malformed response', async () => {
   for (const answer of [{ status: 401, json: {} }, { status: 403, json: {} }, { json: {} }, { status: 404, body: '<html>Not found</html>', headers: { 'content-type': 'text/html' } }, new Error('offline')]) {
     const { calls } = await refused((url) => url.pathname === '/api/v2/users/me/' ? answer : undefined as never)
@@ -388,6 +401,33 @@ test('a failed refresh after a good one is stale and keeps the items; status ?',
   const state = await worker.request('items.list')
   assert.equal(state.items.length, 2)
   assert.match(state.error ?? '', /boom/)
+  assert.equal(statusTexts(h).at(-1), '?')
+  await worker.deactivate()
+})
+
+test('v1 item page failure retains a complete cached list as stale', async () => {
+  let fail = false
+  plane((url) => {
+    if (url.pathname === '/api/v2/users/me/') return { status: 404, json: {} }
+    if (url.pathname.endsWith('/projects-lite/')) return { json: { results: [{ id: 'p', identifier: 'PP' }], next_cursor: null, next_page_results: false } }
+    if (url.pathname.includes('/api/v1/') && url.pathname.endsWith('/work-items/')) {
+      if (fail) return { status: 500, json: { detail: 'items failed' } }
+      return { json: { results: [{ id: 'i1', sequence_id: 1, project: 'p', name: 'Item', assignees: [{ id: USER }], state: { group: 'started', name: 'Started' } }], next_cursor: null, next_page_results: false } }
+    }
+    return undefined
+  })
+  const h = host()
+  const worker = await mountWorker(main, { host: h })
+  assert.equal((await worker.request('connection.connect', CLOUD)).ok, true)
+  await until(async () => (await worker.request('items.list')).completeness === 'complete')
+  assert.deepEqual((await worker.request('items.list')).items.map((i) => i.key), ['PP-1'])
+  fail = true
+  await worker.request('items.list', { force: true })
+  await until(async () => !(await worker.request('items.list')).refreshing)
+  const result = await worker.request('items.list')
+  assert.equal(result.completeness, 'stale')
+  assert.deepEqual(result.items.map((i) => i.key), ['PP-1'])
+  assert.match(result.error ?? '', /items failed/)
   assert.equal(statusTexts(h).at(-1), '?')
   await worker.deactivate()
 })
